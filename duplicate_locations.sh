@@ -5,7 +5,7 @@ export LC_ALL=C
 
 usage() {
     printf 'Usage: %s DIRECTORY\n' "${0##*/}"
-    printf 'Run beside duplicate_file_counts.sh with the original scan directory.\n'
+    printf 'Run beside duplicate_file_counts.sh with the original scan directory. Empty files are skipped.\n'
 }
 
 if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
@@ -64,7 +64,7 @@ batch_limit=8192
 sort_options=(-T "$work" -S 64M --parallel=1 -t $'\t')
 journal_size=$(stat -c '%s' -- "$journal")
 
-# Keep the latest complete record per inode, then sort records into hash groups.
+# Keep the latest complete record per inode, skipping empty files before grouping.
 head -c "$journal_size" -- "$journal" |
     awk -F '\t' '
         NF == 4 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+:[0-9]+$/ &&
@@ -73,12 +73,18 @@ head -c "$journal_size" -- "$journal" |
     ' |
     sort "${sort_options[@]}" --stable -k2,2 |
     awk -F '\t' '
+        function emit_file() {
+            if (inode != "" && size > 0) print record
+        }
         $2 != inode {
-            if (inode != "") print record
+            emit_file()
             inode = $2
         }
-        { record = $1 "\t" $4 "\t" $2 "\t" $3 }
-        END { if (inode != "") print record }
+        {
+            size = $1
+            record = $1 "\t" $4 "\t" $2 "\t" $3
+        }
+        END { emit_file() }
     ' |
     sort "${sort_options[@]}" -k1,1 -k2,2 > "$work/records"
 
