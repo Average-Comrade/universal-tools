@@ -7,91 +7,86 @@ $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
 
-$logResult = function (string $message, int $trackingType = -1, string $technicalDetails = ''): void {
-    $this->WriteToTrackingService(trim($message . ' ' . $technicalDetails), 0, $trackingType);
-};
-
-$printWorkflowCard = function (int $typeId, int $cardId): void {
-    try {
-        $recipientId = method_exists($this->workflow, 'getStartedBy')
-            ? (int) $this->workflow->getStartedBy()
-            : (int) \Bitrix\Main\Engine\CurrentUser::get()->getId();
-        if ($recipientId <= 0 || !\Bitrix\Main\Loader::includeModule('pull')) {
-            throw new \RuntimeException('Console delivery needs Push & Pull and a workflow user.');
-        }
-
-        $accepted = \CPullStack::AddByUser($recipientId, [
-            'module_id' => 'crm',
-            'command' => 'targetDateWorkflowCard',
-            'params' => ['entityTypeId' => $typeId, 'itemId' => $cardId],
-        ]);
-        if (!$accepted) {
-            throw new \RuntimeException('Push & Pull rejected the console message.');
-        }
-    } catch (\Throwable $error) {
-        $this->WriteToTrackingService('Console delivery error. ' . $error->getMessage(), 0, \CBPTrackingType::Error);
-    }
-};
-
 try {
     \Bitrix\Main\Loader::includeModule('crm');
     [$workflowTypeId, $workflowItemId] = \CCrmBizProcHelper::resolveEntityId($this->GetDocumentId());
-    $printWorkflowCard((int) $workflowTypeId, (int) $workflowItemId);
-
-    if ($preview) {
-        $logResult("Target date started. Workflow card #{$workflowItemId}, entityTypeId {$workflowTypeId}.");
-    }
 
     if ($itemId === null && (int) $workflowTypeId !== (int) $entityTypeId) {
-        $logResult(
-            "Target date skipped. Workflow card #{$workflowItemId} has entityTypeId {$workflowTypeId}. "
-            . "The configured entityTypeId is {$entityTypeId}. Set the target smart-process card ID explicitly.",
-            \CBPTrackingType::Error
+        throw new \RuntimeException(
+            "Workflow card #{$workflowItemId} has entityTypeId {$workflowTypeId}. "
+            . "Set the target card ID for entityTypeId {$entityTypeId}."
         );
-        return;
     }
+
     $itemId = $itemId ?? $workflowItemId;
     $factory = \Bitrix\Crm\Service\Container::getInstance()->getFactory($entityTypeId);
     $item = $factory ? $factory->getItem($itemId) : null;
     if (!$item) {
-        $logResult("Target date failed. Card {$itemId} was not found for entityTypeId {$entityTypeId}.", \CBPTrackingType::Error);
-        return;
+        throw new \RuntimeException("Card #{$itemId} was not found for entityTypeId {$entityTypeId}.");
     }
 
     if ($item->get($targetField)) {
-        $logResult("Target date #{$itemId} skipped. {$targetField} is already filled.");
+        $this->WriteToTrackingService("Target date #{$itemId} skipped. {$targetField} is already filled.");
         return;
     }
 
-    $entry = \Bitrix\Crm\History\Entity\EntityStageHistoryTable::getList([
-        'select' => ['STAGE_ID', 'CREATED_TIME'],
-        'filter' => [
-            '=OWNER_TYPE_ID' => $entityTypeId,
-            '=OWNER_ID' => $itemId,
-            '@STAGE_ID' => $targetStages,
-            '@TYPE_ID' => [1, 2, 3, 5], // Creation, stage change, finalization, and pipeline change.
-        ],
-        'order' => ['CREATED_TIME' => 'ASC', 'ID' => 'ASC'],
-        'limit' => 1,
-    ])->fetch();
+    $entry = null;
+    if (class_exists(\Bitrix\Crm\History\Entity\EntityStageHistoryTable::class)) {
+        $entry = \Bitrix\Crm\History\Entity\EntityStageHistoryTable::getList([
+            'select' => ['STAGE_ID', 'CREATED_TIME'],
+            'filter' => [
+                '=OWNER_TYPE_ID' => $entityTypeId,
+                '=OWNER_ID' => $itemId,
+                '@STAGE_ID' => $targetStages,
+                '@TYPE_ID' => [1, 2, 3, 5], // Creation, stage change, finalization, and pipeline change.
+            ],
+            'order' => ['CREATED_TIME' => 'ASC', 'ID' => 'ASC'],
+            'limit' => 1,
+        ])->fetch();
+    }
+
+    $timelineFilter = [
+        '=TYPE_ID' => \Bitrix\Crm\Timeline\TimelineType::MODIFICATION,
+        '=ASSOCIATED_ENTITY_TYPE_ID' => $entityTypeId,
+        '=ASSOCIATED_ENTITY_ID' => $itemId,
+    ];
+    if ($entry) {
+        $timelineFilter['<CREATED'] = $entry['CREATED_TIME'];
+    }
+    $timeline = \Bitrix\Crm\Timeline\Entity\TimelineTable::getList([
+        'select' => ['CREATED', 'SETTINGS'],
+        'filter' => $timelineFilter,
+        'order' => ['CREATED' => 'ASC', 'ID' => 'ASC'],
+    ]);
+
+    while ($event = $timeline->fetch()) {
+        $settings = $event['SETTINGS'];
+        $stage = [
+            'STAGE_ID' => $settings['FINISH'] ?? null,
+            'CATEGORY_ID' => $settings['FINISH_STAGE_ID'] ?? null,
+        ][$settings['FIELD'] ?? ''] ?? null;
+        if (in_array($stage, $targetStages, true)) {
+            $entry = ['STAGE_ID' => $stage, 'CREATED_TIME' => $event['CREATED']];
+            break;
+        }
+    }
 
     if (!$entry) {
-        $codes = implode(', ', $targetStages);
-        $logResult("Target date #{$itemId} skipped. No entry for {$codes} in stage history of entityTypeId {$entityTypeId}.");
+        $this->WriteToTrackingService("Target date #{$itemId} skipped. No recorded entry into a target stage.");
         return;
     }
 
-    $date = $entry['CREATED_TIME'];
     $stage = $entry['STAGE_ID'];
+    $date = $entry['CREATED_TIME'];
     $dateText = $date->format('Y-m-d H:i:s');
     if ($preview) {
-        $logResult("Target date #{$itemId} preview. {$stage} at {$dateText}.");
+        $this->WriteToTrackingService("Target date #{$itemId} preview. {$stage} at {$dateText}.");
         return;
     }
 
     $item = $factory->getItem($itemId);
     if ($item->get($targetField)) {
-        $logResult("Target date #{$itemId} skipped. {$targetField} was filled during the lookup.");
+        $this->WriteToTrackingService("Target date #{$itemId} skipped. {$targetField} was filled during the lookup.");
         return;
     }
 
@@ -102,26 +97,20 @@ try {
         ->disableBizProc()
         ->launch();
     if (!$result->isSuccess()) {
-        $reason = implode('. ', $result->getErrorMessages());
-        $logResult("Target date #{$itemId} failed. {$reason}", \CBPTrackingType::Error);
-        return;
+        throw new \RuntimeException(implode('. ', $result->getErrorMessages()));
     }
 
     $storedItem = $factory->getItem($itemId);
     $storedDate = $storedItem ? $storedItem->get($targetField) : null;
     if (!$storedDate instanceof \Bitrix\Main\Type\DateTime || $storedDate->getTimestamp() !== $expectedTimestamp) {
-        $logResult(
-            "Target date #{$itemId} failed. CRM reported success, but {$targetField} did not contain {$dateText} on reread.",
-            \CBPTrackingType::Error
-        );
-        return;
+        throw new \RuntimeException("CRM reported success, but {$targetField} did not contain {$dateText} on reread.");
     }
 
-    $logResult("Target date #{$itemId} saved to {$targetField}. {$stage} at {$dateText}.");
+    $this->WriteToTrackingService("Target date #{$itemId} saved to {$targetField}. {$stage} at {$dateText}.");
 } catch (\Throwable $error) {
-    $logResult(
-        "Target date #{$itemId} failed. Technical details are in the workflow journal.",
-        \CBPTrackingType::Error,
-        $error->getMessage()
+    $this->WriteToTrackingService(
+        "Target date #{$itemId} failed. " . $error->getMessage(),
+        0,
+        \CBPTrackingType::Error
     );
 }
