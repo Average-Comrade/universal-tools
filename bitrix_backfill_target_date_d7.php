@@ -7,44 +7,36 @@ $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
 
-$this->WriteToTrackingService(
-    'Target date PHP reached. Document ' . json_encode($this->GetDocumentId()),
-    0,
-    \CBPTrackingType::Report
-);
-
-$timelineBinding = null;
-$logResult = function (string $message, int $trackingType = -1, string $technicalDetails = '') use (&$timelineBinding): void {
+$logResult = function (string $message, int $trackingType = -1, string $technicalDetails = ''): void {
     $this->WriteToTrackingService(trim($message . ' ' . $technicalDetails), 0, $trackingType);
-    if ($timelineBinding === null) {
-        return;
-    }
+};
 
+$printWorkflowCard = function (int $typeId, int $cardId): void {
     try {
-        $commentId = \Bitrix\Crm\Timeline\CommentEntry::create([
-            'TEXT' => $message,
-            'AUTHOR_ID' => (int) \Bitrix\Main\Engine\CurrentUser::get()->getId(),
-            'BINDINGS' => [$timelineBinding],
-        ]);
-        if (!$commentId) {
-            throw new \RuntimeException('Bitrix did not create the timeline comment.');
+        $recipientId = method_exists($this->workflow, 'getStartedBy')
+            ? (int) $this->workflow->getStartedBy()
+            : (int) \Bitrix\Main\Engine\CurrentUser::get()->getId();
+        if ($recipientId <= 0 || !\Bitrix\Main\Loader::includeModule('pull')) {
+            throw new \RuntimeException('Console delivery needs Push & Pull and a workflow user.');
         }
 
-        \Bitrix\Crm\Timeline\CommentController::getInstance()->onCreate(
-            $commentId,
-            ['COMMENT' => $message] + $timelineBinding
-        );
+        $accepted = \CPullStack::AddByUser($recipientId, [
+            'module_id' => 'crm',
+            'command' => 'targetDateWorkflowCard',
+            'params' => ['entityTypeId' => $typeId, 'itemId' => $cardId],
+        ]);
+        if (!$accepted) {
+            throw new \RuntimeException('Push & Pull rejected the console message.');
+        }
     } catch (\Throwable $error) {
-        $this->WriteToTrackingService('Timeline comment error. ' . $error->getMessage(), 0, \CBPTrackingType::Error);
+        $this->WriteToTrackingService('Console delivery error. ' . $error->getMessage(), 0, \CBPTrackingType::Error);
     }
 };
 
 try {
     \Bitrix\Main\Loader::includeModule('crm');
     [$workflowTypeId, $workflowItemId] = \CCrmBizProcHelper::resolveEntityId($this->GetDocumentId());
-    if ($workflowTypeId > 0 && $workflowItemId > 0) {
-        $timelineBinding = ['ENTITY_TYPE_ID' => $workflowTypeId, 'ENTITY_ID' => $workflowItemId];
-    }
+    $printWorkflowCard((int) $workflowTypeId, (int) $workflowItemId);
 
     if ($preview) {
         $logResult("Target date started. Workflow card #{$workflowItemId}, entityTypeId {$workflowTypeId}.");
@@ -66,7 +58,6 @@ try {
         return;
     }
 
-    $timelineBinding = ['ENTITY_TYPE_ID' => $entityTypeId, 'ENTITY_ID' => $itemId];
     if ($item->get($targetField)) {
         $logResult("Target date #{$itemId} skipped. {$targetField} is already filled.");
         return;
