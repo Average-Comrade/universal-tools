@@ -2,19 +2,19 @@
 
 // Paste into the business process action "PHP-код" without the opening PHP tag.
 $entityTypeId = 0; // Set your smart process entityTypeId.
-$itemId = (int) '{=Document:ID}';
+$itemId = null; // Set a numeric ID here to use a specific card. Null uses the workflow card.
 $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
 
-$logPreview = function (string $message): void {
-    $this->WriteToTrackingService($message);
+$logResult = function (string $message, int $trackingType = -1): void {
+    $this->WriteToTrackingService($message, 0, $trackingType);
     $response = \Bitrix\Main\Context::getCurrent()?->getResponse();
     if (!$response instanceof \Bitrix\Main\HttpResponse) {
         return;
     }
 
-    // The browser can read the preview from an AJAX response without changing its JSON body.
+    // Expose the result to DevTools for AJAX requests.
     $response->getHeaders()->add('Server-Timing', 'bitrix-target-date;desc="' . rawurlencode($message) . '"');
     $json = \Bitrix\Main\Web\Json::encode($message, JSON_HEX_TAG);
     \Bitrix\Main\Page\Asset::getInstance()->addString("<script>console.log({$json});</script>");
@@ -22,12 +22,15 @@ $logPreview = function (string $message): void {
 
 try {
     \Bitrix\Main\Loader::includeModule('crm');
+    $itemId ??= \CCrmBizProcHelper::resolveEntityId($this->GetDocumentId())[1];
     $factory = \Bitrix\Crm\Service\Container::getInstance()->getFactory($entityTypeId);
-    $item = $factory->getItem($itemId);
+    $item = $factory?->getItem($itemId);
+    if (!$item) {
+        throw new \RuntimeException("Card {$itemId} was not found for entityTypeId {$entityTypeId}.");
+    }
+
     if ($item->get($targetField)) {
-        if ($preview) {
-            $logPreview("Target date #{$itemId} skipped. Field already filled.");
-        }
+        $logResult("Target date #{$itemId} skipped. {$targetField} is already filled.");
         return;
     }
 
@@ -44,12 +47,8 @@ try {
     ])->fetch();
 
     if (!$entry) {
-        $message = "Target date #{$itemId} skipped. No target stage in history.";
-        if ($preview) {
-            $logPreview($message);
-        } else {
-            $this->WriteToTrackingService($message);
-        }
+        $codes = implode(', ', $targetStages);
+        $logResult("Target date #{$itemId} skipped. No entry for {$codes} in stage history of entityTypeId {$entityTypeId}.");
         return;
     }
 
@@ -57,15 +56,17 @@ try {
     $stage = $entry['STAGE_ID'];
     $dateText = $date->format('Y-m-d H:i:s');
     if ($preview) {
-        $logPreview("Target date #{$itemId} preview. {$stage} at {$dateText}.");
+        $logResult("Target date #{$itemId} preview. {$stage} at {$dateText}.");
         return;
     }
 
     $item = $factory->getItem($itemId);
     if ($item->get($targetField)) {
+        $logResult("Target date #{$itemId} skipped. {$targetField} was filled during the lookup.");
         return;
     }
 
+    $expectedTimestamp = $date->getTimestamp();
     $item->set($targetField, $date);
     $result = $factory->getUpdateOperation($item)
         ->disableAutomation()
@@ -75,7 +76,12 @@ try {
         throw new \RuntimeException(implode('. ', $result->getErrorMessages()));
     }
 
-    $this->WriteToTrackingService("Target date #{$itemId} saved. {$stage} at {$dateText}.");
+    $storedDate = $factory->getItem($itemId)?->get($targetField);
+    if (!$storedDate instanceof \Bitrix\Main\Type\DateTime || $storedDate->getTimestamp() !== $expectedTimestamp) {
+        throw new \RuntimeException("CRM reported success, but {$targetField} did not contain {$dateText} on reread.");
+    }
+
+    $logResult("Target date #{$itemId} saved to {$targetField}. {$stage} at {$dateText}.");
 } catch (\Throwable $error) {
-    $this->WriteToTrackingService('Target date failed. ' . $error->getMessage(), 0, \CBPTrackingType::Error);
+    $logResult("Target date #{$itemId} failed. " . $error->getMessage(), \CBPTrackingType::Error);
 }
