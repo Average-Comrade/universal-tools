@@ -6,13 +6,18 @@ $itemId = null; // Set a numeric ID here to use a specific card. Null uses the w
 $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
+$errorBinding = null;
 
 try {
     \Bitrix\Main\Loader::includeModule('crm');
     [$workflowTypeId, $workflowItemId] = \CCrmBizProcHelper::resolveEntityId($this->GetDocumentId());
 
+    if ($workflowTypeId > 0 && $workflowItemId > 0) {
+        $errorBinding = ['ENTITY_TYPE_ID' => $workflowTypeId, 'ENTITY_ID' => $workflowItemId];
+    }
+
     if ($itemId === null && (int) $workflowTypeId !== (int) $entityTypeId) {
-        throw new \RuntimeException(
+        throw new \DomainException(
             "Workflow card #{$workflowItemId} has entityTypeId {$workflowTypeId}. "
             . "Set the target card ID for entityTypeId {$entityTypeId}."
         );
@@ -22,9 +27,10 @@ try {
     $factory = \Bitrix\Crm\Service\Container::getInstance()->getFactory($entityTypeId);
     $item = $factory ? $factory->getItem($itemId) : null;
     if (!$item) {
-        throw new \RuntimeException("Card #{$itemId} was not found for entityTypeId {$entityTypeId}.");
+        throw new \DomainException("Card #{$itemId} was not found for entityTypeId {$entityTypeId}.");
     }
 
+    $errorBinding = ['ENTITY_TYPE_ID' => $entityTypeId, 'ENTITY_ID' => $itemId];
     if ($item->get($targetField)) {
         $this->WriteToTrackingService("Target date #{$itemId} skipped. {$targetField} is already filled.");
         return;
@@ -97,13 +103,13 @@ try {
         ->disableBizProc()
         ->launch();
     if (!$result->isSuccess()) {
-        throw new \RuntimeException(implode('. ', $result->getErrorMessages()));
+        throw new \DomainException(implode('. ', $result->getErrorMessages()));
     }
 
     $storedItem = $factory->getItem($itemId);
     $storedDate = $storedItem ? $storedItem->get($targetField) : null;
     if (!$storedDate instanceof \Bitrix\Main\Type\DateTime || $storedDate->getTimestamp() !== $expectedTimestamp) {
-        throw new \RuntimeException("CRM reported success, but {$targetField} did not contain {$dateText} on reread.");
+        throw new \DomainException("CRM reported success, but {$targetField} did not contain {$dateText} on reread.");
     }
 
     $this->WriteToTrackingService("Target date #{$itemId} saved to {$targetField}. {$stage} at {$dateText}.");
@@ -113,4 +119,35 @@ try {
         0,
         \CBPTrackingType::Error
     );
+
+    if ($errorBinding === null) {
+        return;
+    }
+
+    $reason = $error instanceof \DomainException || $error instanceof \Bitrix\Main\ArgumentException
+        ? $error->getMessage()
+        : get_class($error) . '. See the workflow journal for details.';
+    $message = 'Target date failed. ' . $reason;
+
+    try {
+        $commentId = \Bitrix\Crm\Timeline\CommentEntry::create([
+            'TEXT' => $message,
+            'AUTHOR_ID' => (int) \Bitrix\Main\Engine\CurrentUser::get()->getId(),
+            'BINDINGS' => [$errorBinding],
+        ]);
+        if ($commentId <= 0) {
+            throw new \RuntimeException('Bitrix did not create the timeline comment.');
+        }
+
+        \Bitrix\Crm\Timeline\CommentController::getInstance()->onCreate(
+            $commentId,
+            ['COMMENT' => $message] + $errorBinding
+        );
+    } catch (\Throwable $timelineError) {
+        $this->WriteToTrackingService(
+            'Could not report the error in the timeline. ' . $timelineError->getMessage(),
+            0,
+            \CBPTrackingType::Error
+        );
+    }
 }
