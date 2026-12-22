@@ -7,6 +7,12 @@ $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
 
+$this->WriteToTrackingService(
+    'Target date PHP reached. Document ' . json_encode($this->GetDocumentId()),
+    0,
+    \CBPTrackingType::Report
+);
+
 $timelineBinding = null;
 $logResult = function (string $message, int $trackingType = -1, string $technicalDetails = '') use (&$timelineBinding): void {
     $this->WriteToTrackingService(trim($message . ' ' . $technicalDetails), 0, $trackingType);
@@ -39,9 +45,22 @@ try {
     if ($workflowTypeId > 0 && $workflowItemId > 0) {
         $timelineBinding = ['ENTITY_TYPE_ID' => $workflowTypeId, 'ENTITY_ID' => $workflowItemId];
     }
-    $itemId ??= $workflowItemId;
+
+    if ($preview) {
+        $logResult("Target date started. Workflow card #{$workflowItemId}, entityTypeId {$workflowTypeId}.");
+    }
+
+    if ($itemId === null && (int) $workflowTypeId !== (int) $entityTypeId) {
+        $logResult(
+            "Target date skipped. Workflow card #{$workflowItemId} has entityTypeId {$workflowTypeId}. "
+            . "The configured entityTypeId is {$entityTypeId}. Set the target smart-process card ID explicitly.",
+            \CBPTrackingType::Error
+        );
+        return;
+    }
+    $itemId = $itemId ?? $workflowItemId;
     $factory = \Bitrix\Crm\Service\Container::getInstance()->getFactory($entityTypeId);
-    $item = $factory?->getItem($itemId);
+    $item = $factory ? $factory->getItem($itemId) : null;
     if (!$item) {
         $logResult("Target date failed. Card {$itemId} was not found for entityTypeId {$entityTypeId}.", \CBPTrackingType::Error);
         return;
@@ -97,7 +116,8 @@ try {
         return;
     }
 
-    $storedDate = $factory->getItem($itemId)?->get($targetField);
+    $storedItem = $factory->getItem($itemId);
+    $storedDate = $storedItem ? $storedItem->get($targetField) : null;
     if (!$storedDate instanceof \Bitrix\Main\Type\DateTime || $storedDate->getTimestamp() !== $expectedTimestamp) {
         $logResult(
             "Target date #{$itemId} failed. CRM reported success, but {$targetField} did not contain {$dateText} on reread.",
