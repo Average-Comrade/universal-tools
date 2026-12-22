@@ -7,11 +7,27 @@ $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
 
+$logPreview = function (string $message): void {
+    $this->WriteToTrackingService($message);
+    $response = \Bitrix\Main\Context::getCurrent()?->getResponse();
+    if (!$response instanceof \Bitrix\Main\HttpResponse) {
+        return;
+    }
+
+    // The browser can read the preview from an AJAX response without changing its JSON body.
+    $response->getHeaders()->add('Server-Timing', 'bitrix-target-date;desc="' . rawurlencode($message) . '"');
+    $json = \Bitrix\Main\Web\Json::encode($message, JSON_HEX_TAG);
+    \Bitrix\Main\Page\Asset::getInstance()->addString("<script>console.log({$json});</script>");
+};
+
 try {
     \Bitrix\Main\Loader::includeModule('crm');
     $factory = \Bitrix\Crm\Service\Container::getInstance()->getFactory($entityTypeId);
     $item = $factory->getItem($itemId);
     if ($item->get($targetField)) {
+        if ($preview) {
+            $logPreview("Target date #{$itemId} skipped. Field already filled.");
+        }
         return;
     }
 
@@ -28,7 +44,12 @@ try {
     ])->fetch();
 
     if (!$entry) {
-        $this->WriteToTrackingService("Target date #{$itemId} skipped. No target stage in history.");
+        $message = "Target date #{$itemId} skipped. No target stage in history.";
+        if ($preview) {
+            $logPreview($message);
+        } else {
+            $this->WriteToTrackingService($message);
+        }
         return;
     }
 
@@ -36,7 +57,7 @@ try {
     $stage = $entry['STAGE_ID'];
     $dateText = $date->format('Y-m-d H:i:s');
     if ($preview) {
-        $this->WriteToTrackingService("Target date #{$itemId} preview. {$stage} at {$dateText}.");
+        $logPreview("Target date #{$itemId} preview. {$stage} at {$dateText}.");
         return;
     }
 
