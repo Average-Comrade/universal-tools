@@ -7,28 +7,47 @@ $targetField = 'UF_CRM_123456789';
 $targetStages = ['TARGET_STAGE_CODE_1', 'TARGET_STAGE_CODE_2'];
 $preview = true;
 
-$logResult = function (string $message, int $trackingType = -1): void {
-    $this->WriteToTrackingService($message, 0, $trackingType);
-    $response = \Bitrix\Main\Context::getCurrent()?->getResponse();
-    if (!$response instanceof \Bitrix\Main\HttpResponse) {
+$timelineBinding = null;
+$logResult = function (string $message, int $trackingType = -1, string $technicalDetails = '') use (&$timelineBinding): void {
+    $this->WriteToTrackingService(trim($message . ' ' . $technicalDetails), 0, $trackingType);
+    if ($timelineBinding === null) {
         return;
     }
 
-    // Expose the result to DevTools for AJAX requests.
-    $response->getHeaders()->add('Server-Timing', 'bitrix-target-date;desc="' . rawurlencode($message) . '"');
-    $json = \Bitrix\Main\Web\Json::encode($message, JSON_HEX_TAG);
-    \Bitrix\Main\Page\Asset::getInstance()->addString("<script>console.log({$json});</script>");
+    try {
+        $commentId = \Bitrix\Crm\Timeline\CommentEntry::create([
+            'TEXT' => $message,
+            'AUTHOR_ID' => (int) \Bitrix\Main\Engine\CurrentUser::get()->getId(),
+            'BINDINGS' => [$timelineBinding],
+        ]);
+        if (!$commentId) {
+            throw new \RuntimeException('Bitrix did not create the timeline comment.');
+        }
+
+        \Bitrix\Crm\Timeline\CommentController::getInstance()->onCreate(
+            $commentId,
+            ['COMMENT' => $message] + $timelineBinding
+        );
+    } catch (\Throwable $error) {
+        $this->WriteToTrackingService('Timeline comment error. ' . $error->getMessage(), 0, \CBPTrackingType::Error);
+    }
 };
 
 try {
     \Bitrix\Main\Loader::includeModule('crm');
-    $itemId ??= \CCrmBizProcHelper::resolveEntityId($this->GetDocumentId())[1];
+    [$workflowTypeId, $workflowItemId] = \CCrmBizProcHelper::resolveEntityId($this->GetDocumentId());
+    if ($workflowTypeId > 0 && $workflowItemId > 0) {
+        $timelineBinding = ['ENTITY_TYPE_ID' => $workflowTypeId, 'ENTITY_ID' => $workflowItemId];
+    }
+    $itemId ??= $workflowItemId;
     $factory = \Bitrix\Crm\Service\Container::getInstance()->getFactory($entityTypeId);
     $item = $factory?->getItem($itemId);
     if (!$item) {
-        throw new \RuntimeException("Card {$itemId} was not found for entityTypeId {$entityTypeId}.");
+        $logResult("Target date failed. Card {$itemId} was not found for entityTypeId {$entityTypeId}.", \CBPTrackingType::Error);
+        return;
     }
 
+    $timelineBinding = ['ENTITY_TYPE_ID' => $entityTypeId, 'ENTITY_ID' => $itemId];
     if ($item->get($targetField)) {
         $logResult("Target date #{$itemId} skipped. {$targetField} is already filled.");
         return;
@@ -73,15 +92,25 @@ try {
         ->disableBizProc()
         ->launch();
     if (!$result->isSuccess()) {
-        throw new \RuntimeException(implode('. ', $result->getErrorMessages()));
+        $reason = implode('. ', $result->getErrorMessages());
+        $logResult("Target date #{$itemId} failed. {$reason}", \CBPTrackingType::Error);
+        return;
     }
 
     $storedDate = $factory->getItem($itemId)?->get($targetField);
     if (!$storedDate instanceof \Bitrix\Main\Type\DateTime || $storedDate->getTimestamp() !== $expectedTimestamp) {
-        throw new \RuntimeException("CRM reported success, but {$targetField} did not contain {$dateText} on reread.");
+        $logResult(
+            "Target date #{$itemId} failed. CRM reported success, but {$targetField} did not contain {$dateText} on reread.",
+            \CBPTrackingType::Error
+        );
+        return;
     }
 
     $logResult("Target date #{$itemId} saved to {$targetField}. {$stage} at {$dateText}.");
 } catch (\Throwable $error) {
-    $logResult("Target date #{$itemId} failed. " . $error->getMessage(), \CBPTrackingType::Error);
+    $logResult(
+        "Target date #{$itemId} failed. Technical details are in the workflow journal.",
+        \CBPTrackingType::Error,
+        $error->getMessage()
+    );
 }
