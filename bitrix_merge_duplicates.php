@@ -22,6 +22,8 @@ const PLAN_HEADER = [
     'decision', 'sha256', 'bytes', 'general_disk', 'keeper_id', 'file_ids',
     'estimated_extra_bytes', 'fingerprint', 'paths', 'reason',
 ];
+const HASH_HEADER = ['status', 'sha256', 'bytes', 'keeper_id', 'md5', 'reason'];
+const TEST_COPY_LIMIT = 500;
 
 final class GroupSkipped extends RuntimeException
 {
@@ -32,15 +34,24 @@ function usage($stream): void
     fwrite($stream, <<<'HELP'
 Usage:
   php bitrix_merge_duplicates.php storages SITE_ROOT
-  php bitrix_merge_duplicates.php plan SITE_ROOT LOOKUP.tsv GENERAL_DISK_ID [MAX_GROUPS] > plan.tsv
+  php bitrix_merge_duplicates.php settings SITE_ROOT
+  php bitrix_merge_duplicates.php plan SITE_ROOT LOOKUP.tsv [GENERAL_DISK_ID [MAX_GROUPS]] > plan.tsv
+  php bitrix_merge_duplicates.php hash-preview SITE_ROOT LOOKUP.tsv [GENERAL_DISK_ID [MAX_GROUPS]]
+  php bitrix_merge_duplicates.php hash-apply SITE_ROOT LOOKUP.tsv [GENERAL_DISK_ID [MAX_GROUPS]]
   php bitrix_merge_duplicates.php check SITE_ROOT plan.tsv
   php bitrix_merge_duplicates.php apply SITE_ROOT plan.tsv BACKUP_DIRECTORY
+  php bitrix_merge_duplicates.php check-test SITE_ROOT plan.tsv
+  php bitrix_merge_duplicates.php apply-test SITE_ROOT plan.tsv BACKUP_DIRECTORY
 
 Use the original TSV from lookup_duplicate_bitrix_ids.sh.
+Hash preview and hash apply use the same keeper selection as plan.
+Hash apply adds missing keeper hashes. Run plan again afterwards.
 After reviewing the old paths and checking for direct URLs, change REVIEW to APPROVE
 for the groups to merge. SKIP rows require separate investigation.
 Test on a staging portal. Apply during maintenance with a consistent DB and upload backup.
 Apply also saves one verified file and the previous mappings in BACKUP_DIRECTORY per group.
+To resume apply, use the same plan and recovery directory. Verified completed groups are skipped.
+Test modes accept up to 500 approved extra copies.
 
 HELP
     );
@@ -52,6 +63,43 @@ function number(string $value): int
         throw new RuntimeException('Expected a positive integer.');
     }
     return (int) $value;
+}
+
+function generalDiskId(?string $provided = null): int
+{
+    if ($provided !== null) {
+        $id = number($provided);
+        $storage = StorageTable::getById($id)->fetch();
+        if (!$storage || ltrim((string) $storage['ENTITY_TYPE'], '\\') !== Common::class) {
+            throw new RuntimeException('Choose a General Disk storage ID from the storages command.');
+        }
+        return $id;
+    }
+
+    $siteId = defined('SITE_ID') ? (string) SITE_ID : '';
+    $candidates = [];
+    $storages = StorageTable::getList([
+        'select' => ['ID', 'ENTITY_ID'],
+        'filter' => [
+            '@ENTITY_TYPE' => [Common::class, '\\' . Common::class],
+            '%ENTITY_ID' => 'shared_files_',
+        ],
+    ]);
+    while ($storage = $storages->fetch()) {
+        $entityId = (string) $storage['ENTITY_ID'];
+        if (strpos($entityId, 'shared_files_') !== 0) {
+            continue;
+        }
+        $id = number((string) $storage['ID']);
+        if ($siteId !== '' && $entityId === 'shared_files_' . $siteId) {
+            return $id;
+        }
+        $candidates[] = $id;
+    }
+    if (count($candidates) === 1) {
+        return $candidates[0];
+    }
+    throw new RuntimeException('Could not identify General Disk automatically. Use storages and pass its ID.');
 }
 
 function tsvRows(string $path, array $columns): Generator
@@ -210,7 +258,7 @@ function currentStat(string $path): array
     return array_intersect_key($stat, array_flip(['dev', 'ino', 'size', 'mtime', 'ctime', 'mode', 'uid', 'gid']));
 }
 
-function prepareGroup(array $ids, int $bytes, string $upload, array $data): array
+function prepareGroup(array $ids, int $bytes, string $upload, array $data, bool $requireHash = true): array
 {
     $ranked = $general = $files = $inodes = [];
     sort($ids, SORT_NUMERIC);
@@ -254,7 +302,7 @@ function prepareGroup(array $ids, int $bytes, string $upload, array $data): arra
         }
     }
     $nativeHash = $data['hashes'][$keeper] ?? null;
-    if ($nativeHash === null || (int) $nativeHash['FILE_SIZE'] !== $bytes || !$nativeHash['FILE_HASH']) {
+    if ($requireHash && ($nativeHash === null || (int) $nativeHash['FILE_SIZE'] !== $bytes || !$nativeHash['FILE_HASH'])) {
         throw new GroupSkipped('Preferred keeper has no matching Bitrix hash entry.');
     }
     foreach ($files as $file) {
@@ -266,6 +314,7 @@ function prepareGroup(array $ids, int $bytes, string $upload, array $data): arra
         'files' => $files,
         'keeper' => $keeper,
         'reason' => $general ? 'General Disk' : 'Oldest recorded Disk date',
+        'native_hash' => $nativeHash,
         'fingerprint' => hash('sha256', serialize([$files, $keeper, $nativeHash])),
     ];
 }
@@ -307,9 +356,32 @@ function writeTsv(array $fields): void
     }
 }
 
-function makePlan(string $lookup, int $generalDisk, string $upload, int $limit): void
+function keeperHashRow(array $group, string $digest, int $bytes, string $upload, bool $apply): array
 {
-    writeTsv(PLAN_HEADER);
+    $keeper = $group['keeper'];
+    $nativeHash = $group['native_hash'];
+    if ($nativeHash !== null) {
+        if ((int) $nativeHash['FILE_SIZE'] !== $bytes || !$nativeHash['FILE_HASH']) {
+            throw new GroupSkipped('Existing keeper hash has missing data or a conflicting size.');
+        }
+        return ['already-indexed', $digest, $bytes, $keeper, $nativeHash['FILE_HASH'], $group['reason']];
+    }
+
+    checkPathOwners($group['files']);
+    $expected = $group['files'][$keeper];
+    $file = findFiles(['=ID' => $keeper], 1)->fetch();
+    if (!$file || array_replace($file, $expected['row']) !== $file
+        || currentStat($expected['path']) !== $expected['stat']) {
+        throw new GroupSkipped('Keeper changed during hash preparation.');
+    }
+    [$status, $hash] = indexFile($file, $upload, $apply, $digest);
+    return [$status, $digest, $bytes, $keeper, $hash, $group['reason']];
+}
+
+function makePlan(string $lookup, int $generalDisk, string $upload, int $limit, string $mode = 'plan'): void
+{
+    $hashMode = $mode !== 'plan';
+    writeTsv($hashMode ? HASH_HEADER : PLAN_HEADER);
     foreach (lookupBatches($lookup, $limit) as $batch) {
         $ids = [];
         foreach ($batch as $rows) {
@@ -329,6 +401,7 @@ function makePlan(string $lookup, int $generalDisk, string $upload, int $limit):
                 $path = '/' . ($row['subdir'] === '' ? '' : $row['subdir'] . '/') . $row['file_name'];
                 $paths[$path] = $path . ($row['file_id'] === '' ? '' : " (ID {$row['file_id']})");
             }
+            $keeper = '';
             try {
                 foreach ($rows as $row) {
                     if (!in_array($row['lookup_status'], ['MATCHED', 'NO_DISK_REFERENCE', 'NO_STORAGE_ID'], true)
@@ -342,7 +415,8 @@ function makePlan(string $lookup, int $generalDisk, string $upload, int $limit):
                 if (count($groupIds) !== $copies || $copies < 2) {
                     throw new GroupSkipped('Lookup does not map one ID to each physical copy.');
                 }
-                $group = prepareGroup(array_keys($groupIds), $bytes, $upload, $data);
+                $group = prepareGroup(array_keys($groupIds), $bytes, $upload, $data, !$hashMode);
+                $keeper = $group['keeper'];
                 foreach ($rows as $row) {
                     $file = $group['files'][(int) $row['file_id']];
                     $stat = $file['stat'];
@@ -352,14 +426,20 @@ function makePlan(string $lookup, int $generalDisk, string $upload, int $limit):
                         throw new GroupSkipped('File path or inode changed since lookup.');
                     }
                 }
+                if ($hashMode) {
+                    writeTsv(keeperHashRow($group, $digest, $bytes, $upload, $mode === 'hash-apply'));
+                    continue;
+                }
                 writeTsv([
                     'REVIEW', $digest, $bytes, $generalDisk, $group['keeper'],
                     implode(',', array_keys($group['files'])), ($copies - 1) * $bytes,
                     $group['fingerprint'], implode(' | ', $paths), $group['reason'],
                 ]);
             } catch (GroupSkipped $error) {
-                writeTsv(['SKIP', $digest, $bytes, $generalDisk, '', '', '', '',
-                    implode(' | ', $paths), $error->getMessage()]);
+                writeTsv($hashMode
+                    ? ['skip', $digest, $bytes, $keeper, '', $error->getMessage()]
+                    : ['SKIP', $digest, $bytes, $generalDisk, '', '', '', '',
+                        implode(' | ', $paths), $error->getMessage()]);
             }
         }
     }
@@ -392,8 +472,9 @@ function checkPathOwners(array $files): void
     }
 }
 
-function saveBackup(string $backupRoot, string $digest, array $group): string
+function saveBackup(string $backupRoot, array $row, array $group): string
 {
+    $digest = $row['sha256'];
     $directory = $backupRoot . '/' . $digest;
     if (!mkdir($directory, 0700)) {
         throw new RuntimeException("Cannot create a new recovery directory at {$directory}.");
@@ -402,7 +483,12 @@ function saveBackup(string $backupRoot, string $digest, array $group): string
     if (!copy($group['files'][$group['keeper']]['path'], $content) || hash_file('sha256', $content) !== $digest) {
         throw new RuntimeException("Cannot make a verified recovery copy in {$directory}.");
     }
-    $before = ['sha256' => $digest, 'keeper' => $group['keeper'], 'files' => []];
+    $before = [
+        'sha256' => $digest,
+        'fingerprint' => $row['fingerprint'],
+        'keeper' => $group['keeper'],
+        'files' => [],
+    ];
     foreach ($group['files'] as $id => $file) {
         $before['files'][$id] = [
             'path_base64' => base64_encode($file['path']),
@@ -422,8 +508,71 @@ function saveBackup(string $backupRoot, string $digest, array $group): string
 function saveJournal(string $path, array $data): void
 {
     $contents = json_encode($data, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
-    if (file_put_contents($path, $contents) !== strlen($contents)) {
+    $partial = $path . '.partial';
+    if (file_put_contents($partial, $contents) !== strlen($contents) || !rename($partial, $path)) {
         throw new RuntimeException("Could not save recovery journal {$path}.");
+    }
+}
+
+function readJournal(string $path): array
+{
+    if (!is_file($path) || is_link($path)) {
+        throw new RuntimeException("Incomplete merge checkpoint. Inspect the recovery files at " . dirname($path) . '.');
+    }
+    return json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+}
+
+function pendingGroups(iterable $groups, string $upload, string $recovery): Generator
+{
+    foreach ($groups as [$row, $ids]) {
+        $digest = $row['sha256'];
+        $directory = $recovery . '/' . $digest;
+        if (!file_exists($directory) && !is_link($directory)) {
+            yield [$row, $ids];
+            continue;
+        }
+        if (!is_dir($directory) || is_link($directory)) {
+            throw new RuntimeException("Unexpected merge checkpoint at {$directory}.");
+        }
+        $before = readJournal($directory . '/before.json');
+        $after = readJournal($directory . '/after.json');
+        $keeper = number($row['keeper_id']);
+        $original = $before['files'] ?? [];
+        sort($ids, SORT_NUMERIC);
+        $savedIds = array_keys($original);
+        sort($savedIds, SORT_NUMERIC);
+        if (($before['sha256'] ?? '') !== $digest || ($before['keeper'] ?? null) !== $keeper
+            || ($before['fingerprint'] ?? $row['fingerprint']) !== $row['fingerprint'] || $savedIds !== $ids
+            || ($after['keeper_intact'] ?? false) !== true
+            || !array_key_exists('native_error', $after) || $after['native_error'] !== null
+            || !array_key_exists('verification_error', $after) || $after['verification_error'] !== null) {
+            throw new RuntimeException("Unverified merge checkpoint at {$directory}. Inspect before retrying.");
+        }
+        foreach ($ids as $id) {
+            $file = $original[$id];
+            $path = uploadPath($upload, [
+                'SUBDIR' => base64_decode($file['subdir_base64'], true),
+                'FILE_NAME' => base64_decode($file['name_base64'], true),
+            ]);
+            if (base64_encode($path) !== $file['path_base64']) {
+                throw new RuntimeException("Merge checkpoint belongs to a different upload directory: {$directory}.");
+            }
+            if ($id === $keeper) {
+                if (currentStat($path) !== $file['stat'] || hash_file('sha256', $path) !== $digest) {
+                    throw new RuntimeException("Saved keeper changed: {$path}.");
+                }
+                continue;
+            }
+            $verification = $after['copies'][$id] ?? [];
+            clearstatcache(true, $path);
+            if (($verification['points_to_keeper'] ?? false) !== true
+                || ($verification['tracked_by_bitrix'] ?? false) !== true
+                || ($verification['old_path_removed'] ?? false) !== true
+                || file_exists($path) || is_link($path)) {
+                throw new RuntimeException("Incomplete merge checkpoint at {$directory}. Inspect before retrying.");
+            }
+        }
+        printf("Already verified: %s keeper=%d copies=%d\n", $digest, $keeper, count($ids) - 1);
     }
 }
 
@@ -475,9 +624,8 @@ function mergeGroup(array $group, string $directory): void
     }
 }
 
-function processPlan(string $plan, string $upload, ?string $backup): void
+function approvedGroups(string $plan): Generator
 {
-    $approved = 0;
     foreach (tsvRows($plan, PLAN_HEADER) as $row) {
         if ($row['decision'] !== 'APPROVE') {
             if (!in_array($row['decision'], ['REVIEW', 'SKIP'], true)) {
@@ -491,22 +639,65 @@ function processPlan(string $plan, string $upload, ?string $backup): void
         if (count($ids) < 2 || count($ids) !== count(array_unique($ids))) {
             throw new RuntimeException('Expected separate file IDs for an approved group.');
         }
-        $disk = number($row['general_disk']);
-        $data = metadata($ids, $disk);
-        $group = prepareGroup($ids, number($row['bytes']), $upload, $data);
-        if ($group['keeper'] !== number($row['keeper_id']) || $group['fingerprint'] !== $row['fingerprint']) {
-            throw new GroupSkipped("The approved plan is stale for {$digest}.");
+        yield [$row, $ids];
+    }
+}
+
+function testGroups(string $plan): array
+{
+    $groups = $seenIds = $seenDigests = [];
+    $copies = 0;
+    foreach (approvedGroups($plan) as [$row, $ids]) {
+        $digest = $row['sha256'];
+        if (isset($seenDigests[$digest])) {
+            throw new RuntimeException("Duplicate group in the test plan: {$digest}.");
         }
-        checkPathOwners($group['files']);
-        foreach ($group['files'] as $id => &$file) {
-            if (hash_file('sha256', $file['path']) !== $digest || currentStat($file['path']) !== $file['stat']) {
-                throw new GroupSkipped("File {$id} no longer matches {$digest}.");
+        $seenDigests[$digest] = true;
+        $copies += count($ids) - 1;
+        if ($copies > TEST_COPY_LIMIT) {
+            throw new RuntimeException('The test plan exceeds ' . TEST_COPY_LIMIT . ' extra copies.');
+        }
+        foreach ($ids as $id) {
+            if (isset($seenIds[$id])) {
+                throw new RuntimeException("Bitrix file ID {$id} is in more than one test group.");
             }
-            $file['native_hash'] = $data['hashes'][$id] ?? null;
+            $seenIds[$id] = true;
         }
-        unset($file);
+        $groups[] = [$row, $ids];
+    }
+    if (!$groups) {
+        throw new RuntimeException('The test plan has no APPROVE rows.');
+    }
+    return $groups;
+}
+
+function verifyApprovedGroup(array $row, array $ids, string $upload): array
+{
+    $digest = $row['sha256'];
+    $data = metadata($ids, number($row['general_disk']));
+    $group = prepareGroup($ids, number($row['bytes']), $upload, $data);
+    if ($group['keeper'] !== number($row['keeper_id']) || $group['fingerprint'] !== $row['fingerprint']) {
+        throw new GroupSkipped("The approved plan is stale for {$digest}.");
+    }
+    checkPathOwners($group['files']);
+    foreach ($group['files'] as $id => &$file) {
+        if (hash_file('sha256', $file['path']) !== $digest || currentStat($file['path']) !== $file['stat']) {
+            throw new GroupSkipped("File {$id} no longer matches {$digest}.");
+        }
+        $file['native_hash'] = $data['hashes'][$id] ?? null;
+    }
+    unset($file);
+    return $group;
+}
+
+function processPlan(iterable $groups, string $upload, ?string $backup): void
+{
+    $approved = 0;
+    foreach ($groups as [$row, $ids]) {
+        $digest = $row['sha256'];
+        $group = verifyApprovedGroup($row, $ids, $upload);
         if ($backup !== null) {
-            $directory = saveBackup($backup, $digest, $group);
+            $directory = saveBackup($backup, $row, $group);
             mergeGroup($group, $directory);
         }
         $approved++;
@@ -526,8 +717,11 @@ if (in_array($mode, ['--help', '-h'], true)) {
     usage(STDOUT);
     exit(0);
 }
-if (!(($mode === 'storages' && $argc === 3) || ($mode === 'plan' && in_array($argc, [5, 6], true))
-    || ($mode === 'check' && $argc === 4) || ($mode === 'apply' && $argc === 5))) {
+$lookupMode = in_array($mode, ['plan', 'hash-preview', 'hash-apply'], true);
+if (!((in_array($mode, ['storages', 'settings'], true) && $argc === 3)
+    || ($lookupMode && in_array($argc, [4, 5, 6], true))
+    || (in_array($mode, ['check', 'check-test'], true) && $argc === 4)
+    || (in_array($mode, ['apply', 'apply-test'], true) && $argc === 5))) {
     usage(STDERR);
     exit(2);
 }
@@ -541,8 +735,41 @@ try {
     define('NO_KEEP_STATISTIC', true);
     define('NO_AGENT_STATISTIC', true);
     define('NO_AGENT_CHECK', true);
-    require $documentRoot . '/bitrix/modules/main/include/prolog_before.php';
-    if (!Loader::includeModule('disk') || !is_callable([CFile::class, 'DeleteDuplicates'])) {
+    // This entry point is CLI-only. Use the same startup mode as Bitrix cron scripts.
+    define('NOT_CHECK_PERMISSIONS', true);
+    $startupFinished = false;
+    register_shutdown_function(static function () use (&$startupFinished): void {
+        if (!$startupFinished) {
+            fwrite(STDERR, "Bitrix stopped during CLI startup before the command could run.\n");
+            exit(1);
+        }
+    });
+    // Buffer local hook output while Bitrix starts its session.
+    $previousBufferLevel = ob_get_level();
+    $startupRenderedPage = false;
+    ob_start(static function (string $output) use (&$startupRenderedPage): string {
+        if (preg_match('/<!doctype\s+html\b|<html[\s>]/i', $output)) {
+            $startupRenderedPage = true;
+        } elseif (trim(str_replace("\xEF\xBB\xBF", '', $output)) !== '') {
+            fwrite(STDERR, $output);
+        }
+        return '';
+    });
+    try {
+        require $documentRoot . '/bitrix/modules/main/include/prolog_before.php';
+        $hasDisk = Loader::includeModule('disk');
+    } finally {
+        $startupFinished = true;
+        while (ob_get_level() > $previousBufferLevel) {
+            if (!ob_end_flush()) {
+                break;
+            }
+        }
+    }
+    if ($startupRenderedPage) {
+        throw new RuntimeException('Bitrix returned a browser page during CLI startup.');
+    }
+    if (!$hasDisk || !is_callable([CFile::class, 'DeleteDuplicates'])) {
         throw new RuntimeException('The Bitrix Disk module and CFile::DeleteDuplicates are required.');
     }
 
@@ -560,15 +787,22 @@ try {
     if ($upload === false || !is_dir($upload) || $upload === '/') {
         throw new RuntimeException('Bitrix upload directory is unavailable.');
     }
-    if ($mode === 'plan') {
-        $generalDisk = number($argv[4]);
-        $storage = StorageTable::getById($generalDisk)->fetch();
-        if (!$storage || ltrim((string) $storage['ENTITY_TYPE'], '\\') !== Common::class) {
-            throw new RuntimeException('Choose a General Disk storage ID from the storages command.');
+    if ($mode === 'settings') {
+        $connection = Application::getConnection();
+        $database = (string) $connection->getDatabase();
+        $host = (string) $connection->getHost();
+        if ($database === '' || strpbrk($upload . $database . $host, "\t\r\n") !== false) {
+            throw new RuntimeException('Use explicit preview arguments for this portal configuration.');
         }
-        makePlan($argv[3], $generalDisk, $upload, isset($argv[5]) ? number($argv[5]) : PHP_INT_MAX);
-    } elseif ($mode === 'check') {
-        processPlan($argv[3], $upload, null);
+        writeTsv([$upload, generalDiskId(), $database, $host !== '' ? $host : 'localhost']);
+    } elseif ($lookupMode) {
+        if ($mode !== 'plan') {
+            require_once __DIR__ . '/bitrix_backfill_file_hashes.php';
+        }
+        makePlan($argv[3], generalDiskId($argv[4] ?? null), $upload, isset($argv[5]) ? number($argv[5]) : PHP_INT_MAX, $mode);
+    } elseif ($mode === 'check' || $mode === 'check-test') {
+        $groups = $mode === 'check-test' ? testGroups($argv[3]) : approvedGroups($argv[3]);
+        processPlan($groups, $upload, null);
     } else {
         $backup = realpath($argv[4]);
         if ($backup === false || !is_dir($backup) || !is_writable($backup)
@@ -581,7 +815,13 @@ try {
             throw new RuntimeException('A duplicate merge is already running.');
         }
         try {
-            processPlan($argv[3], $upload, $backup);
+            $groups = $mode === 'apply-test' ? testGroups($argv[3]) : approvedGroups($argv[3]);
+            $groups = pendingGroups($groups, $upload, $backup);
+            if ($mode === 'apply-test') {
+                $groups = iterator_to_array($groups, false);
+                processPlan($groups, $upload, null);
+            }
+            processPlan($groups, $upload, $backup);
         } finally {
             $connection->unlock($lock);
         }
