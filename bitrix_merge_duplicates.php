@@ -43,7 +43,7 @@ Usage:
   php bitrix_merge_duplicates.php check-test SITE_ROOT plan.tsv
   php bitrix_merge_duplicates.php apply-test SITE_ROOT plan.tsv BACKUP_DIRECTORY
 
-Use the original TSV from lookup_duplicate_bitrix_ids.sh.
+Use the lookup TSV created by 03-lookup-ids.php.
 Hash preview and hash apply use the same keeper selection as plan.
 Hash apply adds missing keeper hashes. Run plan again afterwards.
 After reviewing the old paths and checking for direct URLs, change REVIEW to APPROVE

@@ -8,7 +8,7 @@ usage() {
     cat <<'HELP'
 Usage:
   bash bitrix_dedup_steps.sh preview [--checkpoint DIRECTORY] [--max-files COUNT]
-      [--site-root DIRECTORY] [--scan-journal FILE] [-- MYSQL_OPTIONS...]
+      [--site-root DIRECTORY] [--scan-journal FILE]
   bash bitrix_dedup_steps.sh STEP [--checkpoint DIRECTORY]
 
 Run duplicate_file_counts.sh first. Preview runs the export, lookup, keeper plan,
@@ -49,7 +49,6 @@ run=$tools/dedup-run
 site_option=''
 limit_option=''
 journal_option=''
-mysql_option=()
 while (( $# )); do
     case $1 in
         --checkpoint|--site-root|--max-files|--scan-journal)
@@ -69,8 +68,9 @@ while (( $# )); do
             shift 2
             ;;
         --)
-            shift
-            mysql_option=("$@")
+            if (( $# > 1 )); then
+                printf 'Lookup now uses the database configured by the Bitrix site.\n' >&2
+            fi
             break
             ;;
         *) fail "Unknown option: $1" ;;
@@ -78,9 +78,8 @@ while (( $# )); do
 done
 
 [[ $run != */.duplicate-scan-* ]] || fail 'Choose a run directory outside the scan checkpoint.'
-for value in "$site_option" "$journal_option" "${mysql_option[@]}"; do
-    [[ $value != *$'\n'* && $value != --password=* ]] ||
-        fail 'Options must fit on one line. Use -p for a MySQL password prompt.'
+for value in "$site_option" "$journal_option"; do
+    [[ $value != *$'\n'* ]] || fail 'Options must fit on one line.'
 done
 if [[ ! -f $run/.options && $command != preview && $command != export ]]; then
     fail 'Start this checkpoint with preview or export first.'
@@ -89,16 +88,14 @@ fi
 source "$tools/duplicate_checkpoint.sh"
 checkpoint_open "$run" bitrix-dedup-steps-v1 run
 checkpoint_step "$run/.options" printf '%s\n' "${site_option:-/home/bitrix/www}" \
-    "${limit_option:-500}" "$journal_option" "${mysql_option[@]}"
+    "${limit_option:-500}" "$journal_option"
 mapfile -t options < "$run/.options"
 site=${options[0]}
 max_files=${options[1]}
 journal_override=${options[2]}
-mysql_options=("${options[@]:3}")
 if [[ ( -n $site_option && $site_option != "$site" ) ||
       ( -n $limit_option && $limit_option != "$max_files" ) ||
-      ( -n $journal_option && $journal_option != "$journal_override" ) ]] ||
-    { (( ${#mysql_option[@]} )) && [[ $(printf '%s\n' "${mysql_option[@]}") != "$(printf '%s\n' "${mysql_options[@]}")" ]]; }; then
+      ( -n $journal_option && $journal_option != "$journal_override" ) ]]; then
     fail 'This checkpoint already has different options. Use another checkpoint for a new batch.'
 fi
 
@@ -115,9 +112,10 @@ require_file() {
 }
 
 load_settings() {
+    local connection_details
     checkpoint_step "$run/01-portal-settings.tsv" php "$planner" settings "$site"
-    IFS=$'\t' read -r upload general_disk database database_host < "$run/01-portal-settings.tsv"
-    [[ -d $upload && $general_disk =~ ^[1-9][0-9]*$ && -n $database && -n $database_host ]] ||
+    IFS=$'\t' read -r upload general_disk connection_details < "$run/01-portal-settings.tsv"
+    [[ -d $upload && $general_disk =~ ^[1-9][0-9]*$ ]] ||
         fail 'Could not read the portal settings from Bitrix.'
 }
 
@@ -143,21 +141,10 @@ export_paths() {
 
 lookup_ids() {
     require_file "$paths" export
-    load_settings
-    local connection_options=()
-    case $database_host in
-        localhost:/*) connection_options=(--host=localhost "--socket=${database_host#localhost:}") ;;
-        *)
-            if [[ $database_host =~ ^([^:]+):([0-9]+)$ ]]; then
-                connection_options=("--host=${BASH_REMATCH[1]}" "--port=${BASH_REMATCH[2]}")
-            else
-                connection_options=("--host=$database_host")
-            fi
-            ;;
-    esac
-    bash "$tools/lookup_duplicate_bitrix_ids.sh" --checkpoint "$run/.03-lookup" \
-        "$database" "$paths" "${connection_options[@]}" "${mysql_options[@]}"
-    checkpoint_step "$lookup" cat -- "$run/.03-lookup/output.tsv"
+    if [[ ! -e $lookup && ! -L $lookup ]]; then
+        bash "$tools/lookup_duplicate_bitrix_ids.sh" --checkpoint "$run/.03-lookup-php" "$site" "$paths"
+    fi
+    checkpoint_step "$lookup" cat -- "$run/.03-lookup-php/output.tsv"
 }
 
 plan_keepers() {

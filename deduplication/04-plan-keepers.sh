@@ -8,7 +8,7 @@ fi
 
 tools=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
 source "$tools/duplicate_checkpoint.sh"
-dedup_step_require "$1/03-lookup-ids.tsv" 03-lookup-ids.sh
+dedup_step_require "$1/03-lookup-ids.tsv" 03-lookup-ids.php
 dedup_step_open "$1"
 dedup_step_site "$2"
 

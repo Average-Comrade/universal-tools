@@ -7,21 +7,20 @@ umask 077
 usage() {
     cat <<'HELP'
 Usage:
-  bash bitrix_duplicate_test.sh preview [--checkpoint RUN_DIRECTORY] [SITE_ROOT] [MYSQL_OPTIONS...]
+  bash bitrix_duplicate_test.sh preview [--checkpoint RUN_DIRECTORY] [SITE_ROOT]
   bash bitrix_duplicate_test.sh plan LOOKUP.tsv [SITE_ROOT [GENERAL_DISK_ID]]
-  bash bitrix_duplicate_test.sh preview [--checkpoint RUN_DIRECTORY] SITE_ROOT SCANNED_DIRECTORY UPLOAD_DIRECTORY GENERAL_DISK_ID DATABASE [MYSQL_OPTIONS...]
+  bash bitrix_duplicate_test.sh preview [--checkpoint RUN_DIRECTORY] SITE_ROOT SCANNED_DIRECTORY UPLOAD_DIRECTORY GENERAL_DISK_ID
   bash bitrix_duplicate_test.sh hash-preview --checkpoint HASH_DIRECTORY LOOKUP.tsv [SITE_ROOT [GENERAL_DISK_ID]]
   bash bitrix_duplicate_test.sh hash-apply --checkpoint HASH_DIRECTORY LOOKUP.tsv [SITE_ROOT [GENERAL_DISK_ID]]
   bash bitrix_duplicate_test.sh check [SITE_ROOT] PLAN.tsv
   bash bitrix_duplicate_test.sh apply SITE_ROOT PLAN.tsv RECOVERY_DIRECTORY
 
 Short commands default to the directory containing this script. Preview uses the
-site's upload directory, MySQL connection settings, and General Disk. It uses the
+site's upload directory, configured database connection, and General Disk. It uses the
 existing checkpoint and plans whole groups with up to 500 extra physical copies.
 Use --checkpoint with the printed preview directory to resume with the same arguments.
-Use MySQL options such as -u USER -p when the local client needs credentials.
 Plan reuses an existing Bitrix lookup and creates a new plan.tsv for review.
-Hash preview uses the same lookup, for example RUN_DIRECTORY/lookup/output.tsv.
+Hash preview uses the same lookup, for example RUN_DIRECTORY/lookup-php/output.tsv.
 Use a private hash checkpoint such as RUN_DIRECTORY/hashes for both hash commands.
 Hash apply adds missing keeper hashes and saves a fresh plan.tsv in HASH_DIRECTORY.
 Change REVIEW to APPROVE in the first column only for groups selected for the test.
@@ -77,14 +76,13 @@ case $mode in
         checkpoint_open "$run" preview-v1 "${input%% *}"
         printf 'Preview checkpoint: %s\n' "$run"
 
-        if (( $# >= 5 )) && [[ $1 != -* && $2 != -* && $3 != -* && $4 != -* && $5 != -* ]]; then
+        if (( $# >= 4 )) && [[ $1 != -* && $2 != -* && $3 != -* && $4 != -* ]]; then
             if [[ ! $4 =~ ^[1-9][0-9]*$ ]]; then usage >&2; exit 2; fi
             site_root=$1
             scanned_directory=$2
             upload_directory=$3
             general_disk_id=$4
-            database=$5
-            shift 5
+            shift 4
         else
             site_root=$script_directory
             if (( $# )) && [[ $1 != -* ]]; then
@@ -92,22 +90,15 @@ case $mode in
                 shift
             fi
             checkpoint_step "$run/settings.tsv" php "$script_directory/bitrix_merge_duplicates.php" settings "$site_root"
-            IFS=$'\t' read -r upload_directory general_disk_id database database_host < "$run/settings.tsv"
-            if [[ -z $upload_directory || ! $general_disk_id =~ ^[1-9][0-9]*$ || -z $database || -z $database_host ]]; then
+            IFS=$'\t' read -r upload_directory general_disk_id connection_details < "$run/settings.tsv"
+            if [[ -z $upload_directory || ! $general_disk_id =~ ^[1-9][0-9]*$ ]]; then
                 printf 'Could not read the portal settings from Bitrix.\n' >&2
                 exit 1
             fi
             scanned_directory=$upload_directory
-            case $database_host in
-                localhost:/*) set -- --host=localhost "--socket=${database_host#localhost:}" "$@" ;;
-                *)
-                    if [[ $database_host =~ ^([^:]+):([0-9]+)$ ]]; then
-                        set -- "--host=${BASH_REMATCH[1]}" "--port=${BASH_REMATCH[2]}" "$@"
-                    else
-                        set -- "--host=$database_host" "$@"
-                    fi
-                    ;;
-            esac
+        fi
+        if (( $# )); then
+            printf 'Lookup now uses the database configured by the Bitrix site.\n' >&2
         fi
         if [[ ! -f $site_root/bitrix/modules/main/include/prolog_before.php ]]; then
             printf 'Expected the test portal document root.\n' >&2
@@ -122,9 +113,13 @@ case $mode in
         [[ -f $manifest ]]
 
         printf 'Looking up file, Disk object, and storage IDs in Bitrix...\n' >&2
-        lookup_message=$(bash "$script_directory/lookup_duplicate_bitrix_ids.sh" --checkpoint "$run/lookup" "$database" "$manifest" "$@")
-        printf '%s\n' "$lookup_message"
-        lookup=${lookup_message#Bitrix lookup saved to }
+        lookup=$run/lookup/output.tsv
+        if [[ ! -f $lookup ]]; then
+            lookup_message=$(bash "$script_directory/lookup_duplicate_bitrix_ids.sh" \
+                --checkpoint "$run/lookup-php" "$site_root" "$manifest")
+            lookup=${lookup_message#Bitrix lookup saved to }
+        fi
+        printf 'Bitrix lookup saved to %s\n' "$lookup"
         [[ -f $lookup ]]
 
         checkpoint_step "$run/plan.tsv" php "$script_directory/bitrix_merge_duplicates.php" \
