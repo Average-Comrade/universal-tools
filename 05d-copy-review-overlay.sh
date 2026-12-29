@@ -2,20 +2,23 @@
 set -euo pipefail
 umask 077
 
+if [[ ${1:-} == --hash-preview ]]; then
+    shift
+fi
 if (( $# != 4 )); then
-    printf 'Usage: %s SITE_ROOT LOOKUP.tsv KEEPER_PLAN.tsv PORTAL_URL\n' "${0##*/}" >&2
+    printf 'Usage: %s SITE_ROOT LOOKUP.tsv PLAN_OR_HASH_PREVIEW.tsv PORTAL_URL\n' "${0##*/}" >&2
     exit 2
 fi
 
 site=$(realpath -e -- "$1")
 lookup=$(realpath -e -- "$2")
-plan=$(realpath -e -- "$3")
-partial=$(mktemp -- "${plan%/*}/.05d-copy-review.XXXXXX")
+review_input=$(realpath -e -- "$3")
+partial=$(mktemp -- "${review_input%/*}/.05d-copy-review.XXXXXX")
 name=${partial##*/}
-report=${plan%/*}/${name#.}.html
+report=${review_input%/*}/${name#.}.html
 trap 'rm -f -- "$partial"' EXIT
 
-php /dev/stdin "$site" "$lookup" "$plan" "$4" > "$partial" <<'BITRIX_COPY_REVIEW_PHP'
+php /dev/stdin "$site" "$lookup" "$review_input" "$4" > "$partial" <<'BITRIX_COPY_REVIEW_PHP'
 <?php
 
 declare(strict_types=1);
@@ -39,6 +42,8 @@ const PLAN_COLUMNS = [
     'decision', 'sha256', 'bytes', 'general_disk', 'keeper_id', 'file_ids',
     'estimated_extra_bytes', 'fingerprint', 'paths', 'reason',
 ];
+const HASH_PREVIEW_COLUMNS = ['status', 'sha256', 'bytes', 'keeper_id', 'md5', 'reason'];
+const MISSING_HASH_REASON = 'Preferred keeper has no matching Bitrix hash entry.';
 const LOOKUP_COLUMNS = [
     'sha256', 'bytes', 'physical_copies', 'device_inode', 'subdir', 'file_name',
     'file_id', 'db_bytes', 'module_id', 'disk_object_id', 'storage_id', 'reference_type',
@@ -75,41 +80,121 @@ function positiveInt(string $value): int
 {
     $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
     if ($id === false) {
-        throw new RuntimeException("Invalid positive integer in keeper plan: {$value}");
+        throw new RuntimeException("Invalid positive integer in review input: {$value}");
     }
     return $id;
 }
 
 function plannedGroups(string $plan): array
 {
-    $groups = ['APPROVE' => [], 'REVIEW' => []];
+    $groups = $blocked = $seen = [];
     foreach (readRows($plan, PLAN_COLUMNS) as $row) {
         $decision = $row['decision'];
-        if ($decision === 'SKIP') {
-            continue;
-        }
         $digest = $row['sha256'];
-        if (!isset($groups[$decision]) || !preg_match('/^[0-9a-f]{64}$/D', $digest)
-            || isset($groups['APPROVE'][$digest]) || isset($groups['REVIEW'][$digest])) {
+        if (isset($seen[$digest]) || !preg_match('/^[0-9a-f]{64}$/D', $digest)
+            || !in_array($decision, ['APPROVE', 'REVIEW', 'SKIP'], true)) {
             throw new RuntimeException('Invalid or repeated group in keeper plan.');
+        }
+        $seen[$digest] = true;
+        if ($decision === 'SKIP') {
+            if ($row['reason'] !== MISSING_HASH_REASON) {
+                $blocked[$digest] = true;
+            }
+            continue;
         }
         $ids = array_map(__NAMESPACE__ . '\positiveInt', explode(',', $row['file_ids']));
         $keeper = positiveInt($row['keeper_id']);
         if (count($ids) < 2 || count(array_unique($ids)) !== count($ids) || !in_array($keeper, $ids, true)) {
             throw new RuntimeException("Invalid file IDs for group {$digest}.");
         }
-        $groups[$decision][$digest] = [
+        $groups[$digest] = [
             'keeper' => $keeper,
             'copies' => array_values(array_diff($ids, [$keeper])),
             'bytes' => positiveInt($row['bytes']),
+            'status' => $decision,
         ];
     }
-    $approved = $groups['APPROVE'] !== [];
-    $selected = $groups[$approved ? 'APPROVE' : 'REVIEW'];
-    if (!$selected) {
-        throw new RuntimeException('The keeper plan has no APPROVE or REVIEW groups. Check the SKIP reasons first.');
+    return [$groups, $blocked];
+}
+
+function hashPreviewGroups(string $preview, string $lookup, array $excluded): array
+{
+    $groups = $files = $counts = [];
+    foreach (readRows($preview, HASH_PREVIEW_COLUMNS) as $row) {
+        $digest = $row['sha256'];
+        if ($row['status'] !== 'would-add' || isset($excluded[$digest])) {
+            continue;
+        }
+        if (isset($groups[$digest]) || !preg_match('/^[0-9a-f]{64}$/D', $digest)) {
+            throw new RuntimeException('Invalid or repeated group in hash preview.');
+        }
+        $groups[$digest] = [
+            'keeper' => positiveInt($row['keeper_id']),
+            'bytes' => positiveInt($row['bytes']),
+            'status' => $row['status'],
+        ];
     }
-    return [$selected, $approved];
+    if (!$groups) {
+        return [];
+    }
+    foreach (readRows($lookup, LOOKUP_COLUMNS) as $row) {
+        $digest = $row['sha256'];
+        if (!isset($groups[$digest])) {
+            continue;
+        }
+        $count = positiveInt($row['physical_copies']);
+        $bytes = (string) $groups[$digest]['bytes'];
+        if (!in_array($row['lookup_status'], ['MATCHED', 'NO_DISK_REFERENCE', 'NO_STORAGE_ID'], true)
+            || $row['bytes'] !== $bytes || $row['db_bytes'] !== $bytes
+            || ($counts[$digest] ?? $count) !== $count) {
+            throw new RuntimeException("Lookup does not match the hash preview for group {$digest}.");
+        }
+        $files[$digest][positiveInt($row['file_id'])] = true;
+        $counts[$digest] = $count;
+    }
+    foreach ($groups as $digest => &$group) {
+        $ids = array_keys($files[$digest] ?? []);
+        if (count($ids) < 2 || count($ids) !== $counts[$digest] || !isset($files[$digest][$group['keeper']])) {
+            throw new RuntimeException("Missing or inconsistent file IDs for hash preview group {$digest}.");
+        }
+        $group['copies'] = array_values(array_diff($ids, [$group['keeper']]));
+    }
+    unset($group);
+    return $groups;
+}
+
+function reviewGroups(string $input, string $lookup): array
+{
+    $stream = fopen($input, 'rb');
+    if (!$stream) {
+        throw new RuntimeException("Cannot read {$input}.");
+    }
+    $header = explode("\t", rtrim((string) fgets($stream), "\r\n"));
+    fclose($stream);
+
+    $directory = dirname($input);
+    if ($header === PLAN_COLUMNS) {
+        $plan = $input;
+        $preview = $directory . '/05a-preview-hashes.tsv';
+    } elseif ($header === HASH_PREVIEW_COLUMNS) {
+        $preview = $input;
+        $plan = $directory . '/04-keeper-plan-after-hashes.tsv';
+        if (!is_file($plan)) {
+            $plan = $directory . '/04-keeper-plan.tsv';
+        }
+    } else {
+        throw new RuntimeException("Expected a keeper plan or hash preview TSV in {$input}.");
+    }
+
+    [$groups, $blocked] = is_file($plan) ? plannedGroups($plan) : [[], []];
+    if (is_file($preview)) {
+        $groups += hashPreviewGroups($preview, $lookup, $groups + $blocked);
+    }
+    if (!$groups) {
+        throw new RuntimeException('No REVIEW, APPROVE, or would-add groups found in the reports.');
+    }
+    ksort($groups, SORT_STRING);
+    return $groups;
 }
 
 function rowsById(string $table, array $columns, array $ids): array
@@ -340,20 +425,25 @@ function showLinks(array $detail, string $portal): void
     }
 }
 
-function renderReport(array $groups, array $details, string $portal, bool $approved): void
+function renderReport(array $groups, array $details, string $portal): void
 {
     $total = $bytes = 0;
     foreach ($groups as $group) {
         $total += count($group['copies']);
         $bytes += count($group['copies']) * $group['bytes'];
     }
+    $statusNames = [
+        'APPROVE' => 'Согласовано',
+        'REVIEW' => 'На согласовании',
+        'would-add' => 'Требуется регистрация хеша',
+    ];
     ?>
 <!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Копии на удаление</title>
+<title>Копии для проверки</title>
 <style>
     body { font: 16px/1.5 system-ui, sans-serif; color: #172534; background: #f3f5f8; margin: 0; }
     main { max-width: 1080px; margin: auto; padding: 1.5rem 1rem; }
@@ -374,10 +464,9 @@ function renderReport(array $groups, array $details, string $portal, bool $appro
 </head>
 <body>
 <main>
-<h1>Копии на удаление</h1>
-<p>Копий к удалению — <strong><?= $total ?></strong> · Групп — <?= count($groups) ?> · Объём — <?= number_format($bytes, 0, ',', ' ') ?> Б</p>
-<p><?= $approved ? 'Согласованные группы из плана.' : 'Копии, которые будут удалены, если согласовать группы из этого списка.' ?></p>
-<p>Откройте файл по ссылке и отметьте проверенную копию. Ссылки открываются с вашими правами на портале.</p>
+<h1>Копии для проверки</h1>
+<p>Копий для проверки — <strong><?= $total ?></strong> · Групп — <?= count($groups) ?> · Объём — <?= number_format($bytes, 0, ',', ' ') ?> Б</p>
+<p>Откройте файл по ссылке и отметьте проверенную копию. Согласование выполняется по итоговому плану.</p>
 <div class="tools">
     <label>Поиск <input id="query" type="search" placeholder="Имя, путь или ID"></label>
     <label>Где используется
@@ -395,6 +484,7 @@ function renderReport(array $groups, array $details, string $portal, bool $appro
     <?php $keeper = $group['keeper']; ?>
     <section>
         <h2>Группа <?= h(strtoupper(substr($digest, 0, 12))) ?> · Копий — <?= count($group['copies']) ?></h2>
+        <p><?= h($statusNames[$group['status']]) ?></p>
         <div><strong>Храним файл №<?= $keeper ?></strong><?php showLinks($details[$keeper], $portal); ?></div>
         <details><summary>SHA-256 группы</summary><code class="hash"><?= h($digest) ?></code></details>
         <table>
@@ -467,7 +557,7 @@ try {
     if (!is_file($prolog)) {
         throw new RuntimeException('Expected the Bitrix site document root.');
     }
-    [$groups, $approved] = plannedGroups($argv[3]);
+    $groups = reviewGroups($argv[3], $argv[2]);
     $_SERVER['DOCUMENT_ROOT'] = $DOCUMENT_ROOT;
     define('NO_KEEP_STATISTIC', true);
     define('NO_AGENT_STATISTIC', true);
@@ -492,7 +582,7 @@ try {
         throw new RuntimeException('The Bitrix Disk module is unavailable.');
     }
     $details = addLocations(copyDetails($argv[2], $groups), $portal, $hasTasks, $hasCrm);
-    renderReport($groups, $details, $portal, $approved);
+    renderReport($groups, $details, $portal);
 } catch (Throwable $error) {
     fwrite(STDERR, $error->getMessage() . "\n");
     exit(1);
