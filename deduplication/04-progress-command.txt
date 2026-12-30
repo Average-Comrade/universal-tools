@@ -1,0 +1,8 @@
+watch -n 30 '
+file=./full-run/04-keeper-plan.tsv.partial
+[ -f "$file" ] || file=./full-run/04-keeper-plan.tsv
+lines=$(wc -l < "$file") || exit
+processed=$((lines > 0 ? lines - 1 : 0))
+printf "Processed: %d / 440651\nLeft: %d\n" "$processed" "$((440651 - processed))" |
+  tee ./full-run/04-progress.txt
+'
