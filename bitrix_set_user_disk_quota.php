@@ -18,7 +18,7 @@ function usage($stream): void
     fwrite($stream, "Usage: php bitrix_set_user_disk_quota.php preview|apply|apply-missing SITE_ROOT LIMIT_GIB [USER_ID]\n");
     fwrite($stream, "       php bitrix_set_user_disk_quota.php enable-quotas SITE_ROOT\n");
     fwrite($stream, "LIMIT_GIB accepts decimals, for example 0.01.\n");
-    fwrite($stream, "apply-missing sets a quota only for accounts with no quota.\n");
+    fwrite($stream, "Quotas apply to existing personal Disks. apply-missing limits Disks with no quota.\n");
 }
 
 function enableDiskQuotas(): void
@@ -74,14 +74,9 @@ function updateUserQuotas(string $mode, int $limit, ?int $onlyUser): int
         $diskId = $used = $oldLimit = null;
         try {
             $storage = $driver->getStorageByUserId($id);
-            $needsStorage = !$storage;
-            if ($apply && $needsStorage) {
-                $storage = $driver->addUserStorage($id);
-                if (!$storage) {
-                    throw new RuntimeException('Bitrix could not create the personal Disk.');
-                }
-            }
-            if ($storage) {
+            if (!$storage) {
+                $status = 'skipped-no-disk';
+            } else {
                 $diskId = (int) $storage->getId();
                 $savedLimit = $storage->getSizeLimit();
                 $oldLimit = $savedLimit === null ? null : (int) $savedLimit;
@@ -94,19 +89,13 @@ function updateUserQuotas(string $mode, int $limit, ?int $onlyUser): int
                     throw new RuntimeException('The personal Disk has no root folder.');
                 }
                 $used = (int) $root->countSizeOfVersions();
-            } else {
-                $used = 0;
-            }
-
-            if ($oldLimit === $limit) {
                 $status = 'unchanged';
-            } elseif (!$apply) {
-                $status = $needsStorage ? 'would-create-and-set' : 'would-set';
-            } else {
-                if (!$storage->setSizeLimit($limit) || (int) $storage->getSizeLimit() !== $limit) {
-                    throw new RuntimeException('Bitrix did not confirm the requested quota.');
+                if ($oldLimit !== $limit) {
+                    if ($apply && (!$storage->setSizeLimit($limit) || (int) $storage->getSizeLimit() !== $limit)) {
+                        throw new RuntimeException('Bitrix did not confirm the requested quota.');
+                    }
+                    $status = $apply ? 'set' : 'would-set';
                 }
-                $status = $needsStorage ? 'created-and-set' : 'set';
             }
         } catch (Throwable $error) {
             fprintf(STDERR, "User %d: %s\n", $id, $error->getMessage());
@@ -114,8 +103,9 @@ function updateUserQuotas(string $mode, int $limit, ?int $onlyUser): int
         }
 
         $counts[$status] = ($counts[$status] ?? 0) + 1;
+        $previousLimitLabel = $enabled ? 'unlimited' : 'unavailable';
         printf("%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", $id, $user['ACTIVE'], $diskId ?? '', $used ?? '',
-            $oldLimit ?? ($enabled ? 'unlimited' : 'unavailable'), $limit,
+            $diskId === null ? '' : ($oldLimit ?? $previousLimitLabel), $limit,
             $used === null ? '' : ($used >= $limit ? 'yes' : 'no'), $status);
     }
     if (!$counts) {

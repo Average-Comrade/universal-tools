@@ -36,6 +36,7 @@ Usage:
   php bitrix_merge_duplicates.php storages SITE_ROOT
   php bitrix_merge_duplicates.php settings SITE_ROOT
   php bitrix_merge_duplicates.php plan SITE_ROOT LOOKUP.tsv [GENERAL_DISK_ID [MAX_GROUPS]] > plan.tsv
+  php bitrix_merge_duplicates.php plan-resume SITE_ROOT LOOKUP.tsv PLAN.tsv.partial
   php bitrix_merge_duplicates.php hash-preview SITE_ROOT LOOKUP.tsv [GENERAL_DISK_ID [MAX_GROUPS]]
   php bitrix_merge_duplicates.php hash-apply SITE_ROOT LOOKUP.tsv [GENERAL_DISK_ID [MAX_GROUPS]]
   php bitrix_merge_duplicates.php check SITE_ROOT plan.tsv
@@ -319,11 +320,10 @@ function prepareGroup(array $ids, int $bytes, string $upload, array $data, bool 
     ];
 }
 
-function lookupBatches(string $path, int $limit): Generator
+function lookupGroups(string $path): Generator
 {
     $digest = '';
-    $batch = [];
-    $count = 0;
+    $rows = [];
     foreach (tsvRows($path, LOOKUP_HEADER) as $row) {
         $next = $row['sha256'];
         validDigest($next);
@@ -331,29 +331,56 @@ function lookupBatches(string $path, int $limit): Generator
             if (strcmp($next, $digest) < 0) {
                 throw new RuntimeException('Lookup TSV must be sorted by SHA-256.');
             }
-            if (count($batch) >= 100 || $count >= $limit) {
-                yield $batch;
-                $batch = [];
-                if ($count >= $limit) {
-                    return;
-                }
+            if ($rows) {
+                yield $digest => $rows;
+                $rows = [];
             }
-            $count++;
             $digest = $next;
         }
-        $batch[$digest][] = $row;
+        $rows[] = $row;
+    }
+    if ($rows) {
+        yield $digest => $rows;
+    }
+}
+
+function lookupBatches(Generator $groups, int $limit): Generator
+{
+    $batch = [];
+    $count = 0;
+    while ($groups->valid()) {
+        $batch[$groups->key()] = $groups->current();
+        $count++;
+        if (count($batch) === 100 || $count === $limit) {
+            yield $batch;
+            if ($count === $limit) {
+                return;
+            }
+            $batch = [];
+        }
+        $groups->next();
     }
     if ($batch) {
         yield $batch;
     }
 }
 
-function writeTsv(array $fields): void
+function writeTsv(array $fields, $stream = STDOUT): void
 {
     $line = implode("\t", $fields) . "\n";
-    if (fwrite(STDOUT, $line) !== strlen($line)) {
+    if (fwrite($stream, $line) !== strlen($line)) {
         throw new RuntimeException('Could not write the plan.');
     }
+}
+
+function lookupGroupPaths(array $rows): string
+{
+    $paths = [];
+    foreach ($rows as $row) {
+        $path = '/' . ($row['subdir'] === '' ? '' : $row['subdir'] . '/') . $row['file_name'];
+        $paths[$path] = $path . ($row['file_id'] === '' ? '' : " (ID {$row['file_id']})");
+    }
+    return implode(' | ', $paths);
 }
 
 function keeperHashRow(array $group, string $digest, int $bytes, string $upload, bool $apply): array
@@ -378,11 +405,14 @@ function keeperHashRow(array $group, string $digest, int $bytes, string $upload,
     return [$status, $digest, $bytes, $keeper, $hash, $group['reason']];
 }
 
-function makePlan(string $lookup, int $generalDisk, string $upload, int $limit, string $mode = 'plan'): void
+function makePlan(Generator $groups, int $generalDisk, string $upload, int $limit, string $mode = 'plan',
+    $output = STDOUT, bool $writeHeader = true): void
 {
     $hashMode = $mode !== 'plan';
-    writeTsv($hashMode ? HASH_HEADER : PLAN_HEADER);
-    foreach (lookupBatches($lookup, $limit) as $batch) {
+    if ($writeHeader) {
+        writeTsv($hashMode ? HASH_HEADER : PLAN_HEADER, $output);
+    }
+    foreach (lookupBatches($groups, $limit) as $batch) {
         $ids = [];
         foreach ($batch as $rows) {
             foreach ($rows as $row) {
@@ -396,11 +426,7 @@ function makePlan(string $lookup, int $generalDisk, string $upload, int $limit, 
             $bytes = number($rows[0]['bytes']);
             $copies = number($rows[0]['physical_copies']);
             $groupIds = [];
-            $paths = [];
-            foreach ($rows as $row) {
-                $path = '/' . ($row['subdir'] === '' ? '' : $row['subdir'] . '/') . $row['file_name'];
-                $paths[$path] = $path . ($row['file_id'] === '' ? '' : " (ID {$row['file_id']})");
-            }
+            $paths = lookupGroupPaths($rows);
             $keeper = '';
             try {
                 foreach ($rows as $row) {
@@ -427,21 +453,97 @@ function makePlan(string $lookup, int $generalDisk, string $upload, int $limit, 
                     }
                 }
                 if ($hashMode) {
-                    writeTsv(keeperHashRow($group, $digest, $bytes, $upload, $mode === 'hash-apply'));
+                    writeTsv(keeperHashRow($group, $digest, $bytes, $upload, $mode === 'hash-apply'), $output);
                     continue;
                 }
                 writeTsv([
                     'REVIEW', $digest, $bytes, $generalDisk, $group['keeper'],
                     implode(',', array_keys($group['files'])), ($copies - 1) * $bytes,
-                    $group['fingerprint'], implode(' | ', $paths), $group['reason'],
-                ]);
+                    $group['fingerprint'], $paths, $group['reason'],
+                ], $output);
             } catch (GroupSkipped $error) {
                 writeTsv($hashMode
                     ? ['skip', $digest, $bytes, $keeper, '', $error->getMessage()]
                     : ['SKIP', $digest, $bytes, $generalDisk, '', '', '', '',
-                        implode(' | ', $paths), $error->getMessage()]);
+                        $paths, $error->getMessage()], $output);
             }
         }
+    }
+}
+
+function resumeKeeperPlan(string $lookup, string $partial, int $generalDisk, string $upload): void
+{
+    $lookup = realpath($lookup);
+    if ($lookup === false) {
+        throw new RuntimeException('The Step 03 lookup is missing.');
+    }
+    if (is_link($partial) || (file_exists($partial) && (!is_file($partial) || stat($partial)['nlink'] !== 1))) {
+        throw new RuntimeException("Unexpected partial keeper plan at {$partial}.");
+    }
+    umask(0077);
+    $stream = fopen($partial, 'c+b');
+    if ($stream === false) {
+        throw new RuntimeException("Could not open the partial keeper plan at {$partial}.");
+    }
+    try {
+        if (!flock($stream, LOCK_EX | LOCK_NB)) {
+            throw new RuntimeException('The partial keeper plan is already in use.');
+        }
+        $lookupStat = currentStat($lookup);
+        $digest = hash_file('sha256', $lookup);
+        if ($digest === false) {
+            throw new RuntimeException('Could not hash the Step 03 lookup.');
+        }
+        $input = ['lookup_sha256' => $digest, 'general_disk' => $generalDisk, 'upload' => $upload];
+        $marker = $partial . '.input.json';
+        $savedInput = file_exists($marker) || is_link($marker);
+        if ($savedInput && readJournal($marker) !== $input) {
+            throw new RuntimeException('Keeper-plan checkpoint inputs changed. Use the original Step 03 lookup.');
+        }
+
+        $groups = lookupGroups($lookup);
+        $offset = $retained = 0;
+        $header = fgets($stream);
+        if ($header !== false && substr($header, -1) === "\n") {
+            if (explode("\t", rtrim($header, "\r\n")) !== PLAN_HEADER) {
+                throw new RuntimeException("Unexpected TSV header in {$partial}.");
+            }
+            $offset = strlen($header);
+            while (($line = fgets($stream)) !== false && substr($line, -1) === "\n") {
+                $row = explode("\t", rtrim($line, "\r\n"));
+                if (count($row) !== count(PLAN_HEADER) || !in_array($row[0], ['REVIEW', 'SKIP'], true)
+                    || !$groups->valid() || $row[1] !== $groups->key() || $row[2] !== $groups->current()[0]['bytes']
+                    || $row[3] !== (string) $generalDisk || $row[8] !== lookupGroupPaths($groups->current())) {
+                    throw new RuntimeException(sprintf('Partial keeper plan row %d does not match the Step 03 lookup.',
+                        $retained + 2));
+                }
+                $offset += strlen($line);
+                $retained++;
+                $groups->next();
+            }
+        }
+        if (!feof($stream)) {
+            throw new RuntimeException("Could not finish reading the partial keeper plan at {$partial}.");
+        }
+        if (!$savedInput) {
+            saveJournal($marker, $input);
+        }
+        // A stop during a write can leave one incomplete line at the end of the file.
+        if ((ftell($stream) !== $offset && !ftruncate($stream, $offset)) || fseek($stream, $offset) !== 0) {
+            throw new RuntimeException("Could not position the partial keeper plan at {$partial}.");
+        }
+        if ($offset === 0) {
+            writeTsv(PLAN_HEADER, $stream);
+        }
+        if ($retained > 0) {
+            fprintf(STDERR, "Resuming keeper plan after %d completed groups.\n", $retained);
+        }
+        makePlan($groups, $generalDisk, $upload, PHP_INT_MAX, 'plan', $stream, false);
+        if (!fflush($stream) || currentStat($lookup) !== $lookupStat) {
+            throw new RuntimeException('Could not finalize the keeper plan from an unchanged Step 03 lookup.');
+        }
+    } finally {
+        fclose($stream);
     }
 }
 
@@ -720,6 +822,7 @@ if (in_array($mode, ['--help', '-h'], true)) {
 $lookupMode = in_array($mode, ['plan', 'hash-preview', 'hash-apply'], true);
 if (!((in_array($mode, ['storages', 'settings'], true) && $argc === 3)
     || ($lookupMode && in_array($argc, [4, 5, 6], true))
+    || ($mode === 'plan-resume' && $argc === 5)
     || (in_array($mode, ['check', 'check-test'], true) && $argc === 4)
     || (in_array($mode, ['apply', 'apply-test'], true) && $argc === 5))) {
     usage(STDERR);
@@ -795,11 +898,14 @@ try {
             throw new RuntimeException('Use explicit preview arguments for this portal configuration.');
         }
         writeTsv([$upload, generalDiskId(), $database, $host !== '' ? $host : 'localhost']);
+    } elseif ($mode === 'plan-resume') {
+        resumeKeeperPlan($argv[3], $argv[4], generalDiskId(), $upload);
     } elseif ($lookupMode) {
         if ($mode !== 'plan') {
             require_once __DIR__ . '/bitrix_backfill_file_hashes.php';
         }
-        makePlan($argv[3], generalDiskId($argv[4] ?? null), $upload, isset($argv[5]) ? number($argv[5]) : PHP_INT_MAX, $mode);
+        makePlan(lookupGroups($argv[3]), generalDiskId($argv[4] ?? null), $upload,
+            isset($argv[5]) ? number($argv[5]) : PHP_INT_MAX, $mode);
     } elseif ($mode === 'check' || $mode === 'check-test') {
         $groups = $mode === 'check-test' ? testGroups($argv[3]) : approvedGroups($argv[3]);
         processPlan($groups, $upload, null);
